@@ -12,6 +12,7 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.type_api import TypeEngine
 
 from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
+from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 
 
 # Inherit SQLAlchemy's defaults for unsupported compiler operations.
@@ -69,8 +70,9 @@ class CloudflareAnalyticsEngineDialect(default.DefaultDialect):
     def get_table_names(
         self, connection: Any, schema: str | None = None, **kw: Any
     ) -> list[str]:
-        """TODO: run ``SHOW TABLES`` and return the dataset names."""
-        raise NotImplementedError
+        """run ``SHOW TABLES`` and return the dataset names."""
+        tables = connection.execute("SHOW TABLES")
+        return [row[0] for row in tables]
 
     def get_view_names(
         self, connection: Any, schema: str | None = None, **kw: Any
@@ -86,10 +88,18 @@ class CloudflareAnalyticsEngineDialect(default.DefaultDialect):
         self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
     ) -> list[dict[str, Any]]:
         """
-        TODO: return the fixed dataset schema: timestamp, _sample_interval,
+        Return the fixed dataset schema: timestamp, _sample_interval,
         index1, blob1-blob20 and double1-double20, typed with types.py.
         """
-        raise NotImplementedError
+        columns = [
+            ("timestamp", types.DateTime()),
+            ("_sample_interval", types.Interval()),
+            ("index1", types.String()),
+            *[(f"blob{i}", types.String()) for i in range(1, 21)],
+            *[(f"double{i}", types.Float()) for i in range(1, 21)],    
+        ]
+
+        return [{"name": name, "type": get_sqla_type(wae_type), "nullable": True, "default": None} for name, wae_type in columns]
 
     def get_pk_constraint(
         self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
