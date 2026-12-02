@@ -118,6 +118,7 @@ class Connection:
     """Holds the credentials. The SQL API is stateless, so there is no session."""
 
     def __init__(self, account_id: str, api_token: str, timeout: float) -> None:
+        self.client = httpx.Client()
         self.account_id = account_id
         self.api_token = api_token
         self.timeout = timeout
@@ -128,13 +129,16 @@ class Connection:
         return Cursor(self)
 
     def close(self) -> None:
+        self.client.close()
         self.closed = True
 
     def commit(self) -> None:
-        """No-op: the driver is read-only and has no transactions."""
+        """Check the connection; the SQL API has no transactions."""
+        self._check_open()
 
     def rollback(self) -> None:
-        """No-op: the driver is read-only and has no transactions."""
+        """Check the connection; the SQL API has no transactions."""
+        self._check_open()
 
     def _check_open(self) -> None:
         if self.closed:
@@ -171,7 +175,7 @@ class Cursor:
         connection = self.connection
         for attempt in range(3):
             try:
-                response = httpx.post(
+                response = connection.client.post(
                     API_URL.format(account_id=connection.account_id),
                     headers={"Authorization": f"Bearer {connection.api_token}"},
                     content=sql.encode(),
@@ -217,7 +221,9 @@ class Cursor:
         return self
 
     def executemany(self, operation: str, seq_of_parameters: Sequence[Any]) -> None:
-        raise NotImplementedError("executemany is not supported")
+        """Batch execution is unsupported for this read-only driver."""
+        self._check_open()
+        raise NotSupportedError("executemany is not supported")
 
     def fetchone(self) -> tuple[Any, ...] | None:
         self._check_executed()
@@ -229,7 +235,10 @@ class Cursor:
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
         self._check_executed()
-        size = size or self.arraysize
+        if size is None:
+            size = self.arraysize
+        if size < 0:
+            raise ProgrammingError("fetchmany size must be non-negative")
         rows = self._rows[self._position : self._position + size]
         self._position += len(rows)
         return rows
@@ -242,6 +251,7 @@ class Cursor:
 
     def close(self) -> None:
         self.closed = True
+        self._rows.clear()
 
     def setinputsizes(self, sizes: Any) -> None:
         """Required by PEP 249; does nothing."""
@@ -265,7 +275,7 @@ def _convert(value: Any, type_name: str) -> Any:
         return None
     if type_name == "DateTime":
         return datetime.fromisoformat(value)
-    if type_name in ("UInt32", "UInt64"):
+    if type_name in ("UInt8", "UInt32", "UInt64"):
         return int(value)
     if type_name == "Float64":
         return float(value)
