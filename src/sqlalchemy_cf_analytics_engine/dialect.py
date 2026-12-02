@@ -5,8 +5,26 @@ from __future__ import annotations
 from types import ModuleType
 from typing import Any
 
+from sqlalchemy import exc
 from sqlalchemy.engine import default
 from sqlalchemy.engine.url import URL
+from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.type_api import TypeEngine
+
+from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
+
+
+# Inherit SQLAlchemy's defaults for unsupported compiler operations.
+class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
+    """Apply Analytics Engine string restrictions to inlined SQL literals."""
+
+    def render_literal_value(self, value: Any, type_: TypeEngine[Any]) -> str:
+        if isinstance(value, str):
+            try:
+                validate_string_literal(value)
+            except ValueError as error:
+                raise exc.CompileError(str(error)) from error
+        return super().render_literal_value(value, type_)
 
 
 class CloudflareAnalyticsEngineDialect(default.DefaultDialect):
@@ -19,6 +37,7 @@ class CloudflareAnalyticsEngineDialect(default.DefaultDialect):
 
     name = "cfwae"
     driver = "httpx"
+    statement_compiler = CloudflareSQLCompiler
 
     supports_statement_cache = True
     supports_alter = False
