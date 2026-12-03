@@ -1,7 +1,7 @@
 # Cloudflare test setup
 
 Use this guide to query live Workers Analytics Engine datasets, generate sample
-data, or record SQL API responses for the test suite. The Python tests use
+data, or record SQL API responses for the test suite. The unit tests use
 recorded responses and run without a Cloudflare account. For local development,
 see [Contributing](../../CONTRIBUTING.md).
 
@@ -55,10 +55,10 @@ deploy the Worker using the steps below.
 Use this step when you need to populate your own account. The Worker simulates
 traffic for an online store and writes to two datasets every five minutes.
 
-| Dataset | One row represents | Example fields |
-| --- | --- | --- |
-| `api_requests` | An API request | Account ID, HTTP method, path, status, latency |
-| `product_events` | A storefront event | User ID, event name, page URL, SKU, quantity |
+| Dataset          | One row represents | Example fields                                 |
+| ---------------- | ------------------ | ---------------------------------------------- |
+| `api_requests`   | An API request     | Account ID, HTTP method, path, status, latency |
+| `product_events` | A storefront event | User ID, event name, page URL, SKU, quantity   |
 
 See the [Worker source](src/index.js) for the full column mapping and the
 [Wrangler configuration](wrangler.jsonc) for the dataset bindings and schedule.

@@ -30,6 +30,17 @@ apilevel = "2.0"
 threadsafety = 1  # threads may share the module, but not connections
 paramstyle = "pyformat"
 
+INTEGER_TYPES = (
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+)
+
 API_URL = (
     "https://api.cloudflare.com/client/v4/accounts/{account_id}/analytics_engine/sql"
 )
@@ -275,7 +286,7 @@ def _convert(value: Any, type_name: str) -> Any:
         return None
     if type_name == "DateTime":
         return datetime.fromisoformat(value)
-    if type_name in ("UInt8", "UInt32", "UInt64"):
+    if type_name in INTEGER_TYPES:
         return int(value)
     if type_name == "Float64":
         return float(value)

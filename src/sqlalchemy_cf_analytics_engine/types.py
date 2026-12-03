@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from sqlalchemy import types
 
-# TODO: confirm the type names the SQL API reports in ``meta`` and fill this in.
+from sqlalchemy_cf_analytics_engine.dbapi import INTEGER_TYPES
+
 TYPE_MAP: dict[str, type[types.TypeEngine]] = {
     "DateTime": types.DateTime,
     "String": types.String,
     "Float64": types.Float,
-    "UInt32": types.Integer,
+    **dict.fromkeys(INTEGER_TYPES, types.Integer),
+    "Int64": types.BigInteger,
     "UInt64": types.BigInteger,
 }
 

@@ -6,6 +6,7 @@ from datetime import time as Time
 from time import localtime
 
 from sqlalchemy_cf_analytics_engine.dbapi import (
+    INTEGER_TYPES,
     Connection,
     Cursor,
     apilevel,
@@ -57,7 +58,7 @@ class _TypeCategory:
 
 
 STRING = _TypeCategory("String")
-NUMBER = _TypeCategory("UInt8", "UInt32", "UInt64", "Float64")
+NUMBER = _TypeCategory(*INTEGER_TYPES, "Float64")
 DATETIME = _TypeCategory("DateTime")
 BINARY = _TypeCategory()
 ROWID = _TypeCategory()
