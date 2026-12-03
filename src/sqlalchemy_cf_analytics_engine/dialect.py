@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection, default, reflection
 from sqlalchemy.engine.url import URL
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.compiler import SQLCompiler
-from sqlalchemy.sql.elements import BindParameter, ColumnClause
+from sqlalchemy.sql.elements import BindParameter, ColumnClause, Label
 from sqlalchemy.sql.type_api import TypeEngine
 
 from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
@@ -20,6 +20,18 @@ from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 # Inherit SQLAlchemy's defaults for unsupported compiler operations.
 class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
     """Compile SQLAlchemy expressions for the Analytics Engine SQL API."""
+
+    def group_by_clause(self, select, **kw):
+        """Use selected labels for WAE's column-name-only grouping syntax."""
+        terms = []
+        for key in select._group_by_clauses:
+            if isinstance(key, Label) and any(
+                key is col for col in select.selected_columns
+            ):
+                terms.append(self.process(key, render_label_as_label=key, **kw))
+            else:
+                terms.append(self.process(key, **kw))
+        return " GROUP BY " + ", ".join(terms) if terms else ""
 
     def visit_column(self, column: ColumnClause[Any], **kwargs: Any) -> str:
         # WAE accepts bare column names. Keep outer references and references

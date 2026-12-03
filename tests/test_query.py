@@ -55,3 +55,12 @@ def test_rate_limit_then_success(monkeypatch):
     )
     cursor = dbapi.connect("account", "token").cursor()
     assert cursor.execute("SHOW TABLES").fetchone() == ("api_requests",)
+
+
+def test_group_by_selected_bucket():
+    from sqlalchemy import column, func, select
+
+    bucket = func.toStartOfHour(column("timestamp")).label("hour bucket")
+    statement = select(bucket, func.count()).group_by(bucket)
+    dialect = create_engine("cfwae://account:token@").dialect
+    assert str(statement.compile(dialect=dialect)).endswith('GROUP BY "hour bucket"')
