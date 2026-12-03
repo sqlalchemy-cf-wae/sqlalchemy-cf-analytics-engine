@@ -1,7 +1,6 @@
 # sqlalchemy-cf-analytics-engine
 
-Query [Cloudflare Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/)  
-datasets as tables with SQLAlchemy 2.x. The package includes a read-only  
+Query [Cloudflare Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) datasets as tables with SQLAlchemy 2.x. The package includes a read-only
 SQLAlchemy dialect and Python DBAPI driver for Cloudflare's SQL API. It also
 registers the SQLGlot dialect under the name `cfwae`.
 
