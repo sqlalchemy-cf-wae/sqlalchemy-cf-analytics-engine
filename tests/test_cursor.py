@@ -2,8 +2,10 @@
 
 import httpx
 import pytest
+from sqlalchemy import types
 
 import sqlalchemy_cf_analytics_engine as dbapi
+from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 from tests.responses import recorded
 
 
@@ -57,3 +59,26 @@ def test_cursor_after_close_is_an_interface_error() -> None:
     connection.close()
     with pytest.raises(dbapi.InterfaceError):
         connection.cursor()
+
+
+def test_integer_widths(monkeypatch):
+    samples = {
+        "UInt16": 256,
+        "Int8": -1,
+        "Int16": -500,
+        "Int32": -100000,
+        "Int64": -4294967296,
+    }
+    response = httpx.Response(
+        200, json={"meta": [{"name": k, "type": k} for k in samples], "data": [samples]}
+    )
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: response)
+    connection = dbapi.connect("account", "token")
+    cursor = connection.cursor().execute("SELECT 1")
+    assert cursor.fetchone() == tuple(samples.values())
+    for code in samples:
+        assert type(get_sqla_type(code)) is (
+            types.BigInteger if code == "Int64" else types.Integer
+        )
+    assert all(col[1] == dbapi.NUMBER for col in cursor.description)
+    connection.close()

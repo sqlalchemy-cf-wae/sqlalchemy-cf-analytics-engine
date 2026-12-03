@@ -6,9 +6,11 @@ from types import ModuleType
 from typing import Any
 
 from sqlalchemy import exc
-from sqlalchemy.engine import default
+from sqlalchemy.engine import Connection, default, reflection
 from sqlalchemy.engine.url import URL
+from sqlalchemy.sql import operators
 from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from sqlalchemy.sql.type_api import TypeEngine
 
 from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
@@ -17,7 +19,61 @@ from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 
 # Inherit SQLAlchemy's defaults for unsupported compiler operations.
 class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
-    """Apply Analytics Engine string restrictions to inlined SQL literals."""
+    """Compile SQLAlchemy expressions for the Analytics Engine SQL API."""
+
+    def visit_column(self, column: ColumnClause[Any], **kwargs: Any) -> str:
+        # WAE accepts bare column names. Keep outer references and references
+        # in multi-source queries qualified so their meaning is preserved.
+        if self.stack and self.stack[-1].get("asfrom_froms") == {column.table}:
+            kwargs["include_table"] = False
+        return super().visit_column(column, **kwargs)
+
+    def visit_binary(self, binary, override_operator=None, **kw):
+        op = override_operator or binary.operator
+        if (
+            op in (operators.in_op, operators.not_in_op)
+            and isinstance(binary.right, BindParameter)
+            and self._expands_membership(binary.right)
+        ):
+            # The list can be empty on one execution and populated on the next.
+            # Let expansion supply the operator along with the list.
+            left = self.process(binary.left, **kw)
+            # SQLAlchemy encloses an expanding bind in parentheses.
+            right = self.process(binary.right, **kw)[1:-1]
+            predicate = f"({left} {right})"
+            return f"(NOT {predicate})" if op is operators.not_in_op else predicate
+        return super().visit_binary(binary, override_operator=override_operator, **kw)
+
+    def _expands_membership(self, parameter):
+        # SQLAlchemy applies custom type-level SQL wrappers to each expanded
+        # value. Keep its native rendering for those expressions.
+        return (
+            parameter.expanding
+            and parameter.expand_op in (operators.in_op, operators.not_in_op)
+            and not parameter.type.dialect_impl(self.dialect)._has_bind_expression
+        )
+
+    def _membership_rhs(self, parameter, values, sql):
+        if not self._expands_membership(parameter):
+            return sql
+        # WAE type-checks IN (NULL) even when followed by AND 1=0.
+        return f"IN ({sql})" if values else "IS NULL AND 1 = 0"
+
+    def _literal_execute_expanding_parameter(self, name, parameter, values, **kw):
+        params, sql = super()._literal_execute_expanding_parameter(
+            name, parameter, values, **kw
+        )
+        if parameter.literal_execute:
+            return params, sql  # already rendered by the literal-binds path
+        return params, self._membership_rhs(parameter, values, sql)
+
+    def _literal_execute_expanding_parameter_literal_binds(
+        self, parameter, values, **kw
+    ):
+        params, sql = super()._literal_execute_expanding_parameter_literal_binds(
+            parameter, values, **kw
+        )
+        return params, self._membership_rhs(parameter, values, sql)
 
     def render_literal_value(self, value: Any, type_: TypeEngine[Any]) -> str:
         if isinstance(value, str):
@@ -64,54 +120,109 @@ class CloudflareAnalyticsEngineDialect(default.DefaultDialect):
     def do_rollback(self, dbapi_connection: Any) -> None:
         """Nothing to roll back: the driver is read-only."""
 
-    def get_schema_names(self, connection: Any, **kw: Any) -> list[str]:
+    def get_schema_names(self, connection: Connection, **kw: Any) -> list[str]:
         return []
 
+    @reflection.cache
     def get_table_names(
-        self, connection: Any, schema: str | None = None, **kw: Any
+        self, connection: Connection, schema: str | None = None, **kw: Any
     ) -> list[str]:
-        """run ``SHOW TABLES`` and return the dataset names."""
-        tables = connection.execute("SHOW TABLES")
-        return [row[0] for row in tables]
+        if schema is not None:
+            return []
+        return list(connection.exec_driver_sql("SHOW TABLES").scalars())
 
     def get_view_names(
-        self, connection: Any, schema: str | None = None, **kw: Any
+        self, connection: Connection, schema: str | None = None, **kw: Any
     ) -> list[str]:
         return []
 
     def has_table(
-        self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
     ) -> bool:
-        return table_name in self.get_table_names(connection, schema, **kw)
+        return table_name in self.get_table_names(connection, schema=schema, **kw)
 
+    def _require_table(
+        self, connection: Connection, table_name: str, schema: str | None, **kw: Any
+    ) -> None:
+        # Even a nonexistent dataset can return column metadata from SELECT *.
+        if not self.has_table(connection, table_name, schema, **kw):
+            raise exc.NoSuchTableError(
+                f"{schema}.{table_name}" if schema else table_name
+            )
+
+    @reflection.cache
     def get_columns(
-        self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
     ) -> list[dict[str, Any]]:
-        """
-        Return the fixed dataset schema: timestamp, _sample_interval,
-        index1, blob1-blob20 and double1-double20, typed with types.py.
-        """
-        columns = [
-            ("timestamp", types.DateTime()),
-            ("_sample_interval", types.Interval()),
-            ("index1", types.String()),
-            *[(f"blob{i}", types.String()) for i in range(1, 21)],
-            *[(f"double{i}", types.Float()) for i in range(1, 21)],    
-        ]
-
-        return [{"name": name, "type": get_sqla_type(wae_type), "nullable": True, "default": None} for name, wae_type in columns]
+        self._require_table(connection, table_name, schema, **kw)
+        identifier = self.identifier_preparer.quote_identifier(table_name)
+        with connection.exec_driver_sql(
+            f"SELECT * FROM {identifier} LIMIT 0"
+        ) as result:
+            return [
+                {
+                    "name": name,
+                    "type": get_sqla_type(kind),
+                    "nullable": True,
+                    "default": None,
+                }
+                for name, kind, *_ in result.cursor.description
+            ]
 
     def get_pk_constraint(
-        self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
     ) -> dict[str, Any]:
+        self._require_table(connection, table_name, schema, **kw)
         return {"constrained_columns": [], "name": None}
 
     def get_foreign_keys(
-        self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
     ) -> list[dict[str, Any]]:
+        self._require_table(connection, table_name, schema, **kw)
         return []
 
     def get_indexes(
-        self, connection: Any, table_name: str, schema: str | None = None, **kw: Any
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
     ) -> list[dict[str, Any]]:
+        self._require_table(connection, table_name, schema, **kw)
+        return []
+
+    def get_unique_constraints(
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
+    ) -> list[dict[str, Any]]:
+        self._require_table(connection, table_name, schema, **kw)
+        return []
+
+    def get_check_constraints(
+        self,
+        connection: Connection,
+        table_name: str,
+        schema: str | None = None,
+        **kw: Any,
+    ) -> list[dict[str, Any]]:
+        self._require_table(connection, table_name, schema, **kw)
         return []

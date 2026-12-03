@@ -2,7 +2,16 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from sqlalchemy import bindparam, create_engine, exc, literal, select, text
+from sqlalchemy import (
+    bindparam,
+    column,
+    create_engine,
+    exc,
+    literal,
+    select,
+    table,
+    text,
+)
 
 import sqlalchemy_cf_analytics_engine as dbapi
 from tests.responses import recorded
@@ -93,14 +102,58 @@ def test_inline_literal_and_expanding_bind(monkeypatch):
     ]
 
 
-def test_empty_core_in_list(monkeypatch):
+def test_cloudflare_rejects_raw_in_null(monkeypatch):
     def post(url, *, content, **kwargs):
         assert b" IN (NULL) AND (1 != 1)" in content
+        return recorded("empty_core_in")
+
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
+    with (
+        create_engine("cfwae://account:token@").connect() as conn,
+        pytest.raises(
+            exc.ProgrammingError, match="IN expression types must be consistent"
+        ),
+    ):
+        conn.exec_driver_sql("SELECT 1 WHERE 1 IN (NULL) AND (1 != 1)")
+
+
+def test_core_dataset_columns(monkeypatch):
+    def post(url, *, content, **kwargs):
+        assert b"SELECT blob1" in content
+        assert b"blob1 IN ('GET', 'POST')" in content
+        assert b"FROM api_requests" in content
         return recorded("select_zero_rows")
 
     monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
-    statement = select(literal(1)).where(
-        literal(1).in_(bindparam("values", expanding=True))
-    )
+    dataset = table("api_requests", column("blob1"))
+    statement = select(dataset.c.blob1).where(dataset.c.blob1.in_(["GET", "POST"]))
+    with create_engine("cfwae://account:token@").connect() as connection:
+        connection.execute(statement)
+
+
+@pytest.mark.parametrize("negate", [False, True])
+def test_empty_and_populated_core_membership(monkeypatch, negate):
+    queries = []
+
+    def post(url, *, content, **kwargs):
+        queries.append(content.decode())
+        return recorded("select_zero_rows")
+
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
+    data = table("api_requests", column("blob1"))
+    values = bindparam("values", expanding=True)
+    predicate = data.c.blob1.not_in(values) if negate else data.c.blob1.in_(values)
+    stmt = select(data.c.blob1).where(predicate)
     with create_engine("cfwae://account:token@").connect() as conn:
-        assert conn.execute(statement, {"values": []}).all() == []
+        for bound in ([], ["GET"], []):
+            conn.execute(stmt, {"values": bound})
+        inline = str(
+            stmt.params(values=[]).compile(
+                dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+            )
+        )
+    prefix = "NOT " if negate else ""
+    assert prefix + "(blob1 IS NULL AND 1 = 0)" in queries[0]
+    assert prefix + "(blob1 IN ('GET'))" in queries[1]
+    assert queries[0] == queries[2]
+    assert prefix + "(blob1 IS NULL AND 1 = 0)" in inline
