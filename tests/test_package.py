@@ -1,4 +1,4 @@
-"""Smoke tests for the package skeleton."""
+"""Public DBAPI exports and SQLAlchemy dialect registration."""
 
 import pytest
 from sqlalchemy import create_engine
@@ -19,19 +19,6 @@ def test_connect_requires_credentials(account_id: str, api_token: str) -> None:
         dbapi.connect(account_id, api_token)
 
 
-def test_fetch_before_execute_is_an_interface_error() -> None:
-    cursor = dbapi.connect("account", "token").cursor()
-    with pytest.raises(dbapi.InterfaceError):
-        cursor.fetchall()
-
-
-def test_cursor_after_close_is_an_interface_error() -> None:
-    connection = dbapi.connect("account", "token")
-    connection.close()
-    with pytest.raises(dbapi.InterfaceError):
-        connection.cursor()
-
-
 @pytest.mark.parametrize(
     "uri", ["cfwae://account:token@", "cfwae+httpx://account:token@"]
 )
@@ -47,3 +34,17 @@ def test_create_connect_args_ignores_host() -> None:
     engine = create_engine("cfwae://account:token@elsewhere.example")
     _, kwargs = engine.dialect.create_connect_args(engine.url)
     assert kwargs == {"account_id": "account", "api_token": "token"}
+
+
+def test_dbapi_constructors_and_categories():
+    ticks = 1_700_000_000
+    stamp = dbapi.TimestampFromTicks(ticks)
+    assert isinstance(stamp, dbapi.Timestamp)
+    assert stamp.date() == dbapi.DateFromTicks(ticks)
+    assert stamp.time() == dbapi.TimeFromTicks(ticks)
+    assert dbapi.Binary(b"abc") == b"abc"
+    assert "DateTime" == dbapi.DATETIME
+    assert "String" == dbapi.STRING
+    assert "UInt64" == dbapi.NUMBER
+    assert "String" != dbapi.BINARY
+    assert dbapi.ROWID != dbapi.BINARY

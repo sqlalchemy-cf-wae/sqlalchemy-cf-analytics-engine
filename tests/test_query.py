@@ -1,17 +1,11 @@
 from datetime import datetime
-from pathlib import Path
 
 import httpx
 import pytest
 from sqlalchemy import create_engine, exc, text
 
 import sqlalchemy_cf_analytics_engine as dbapi
-
-
-def recorded(name):
-    path = Path(__file__).parent / "fixtures" / "responses" / f"{name}.txt"
-    body, status = path.read_text().rsplit("\nHTTP ", 1)
-    return httpx.Response(int(status), content=body)
+from tests.responses import recorded
 
 
 def test_sqlalchemy_query(monkeypatch):
@@ -25,7 +19,7 @@ def test_sqlalchemy_query(monkeypatch):
         assert b";" not in content
         return recorded("time_grain_hour")
 
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", staticmethod(post))
     engine = create_engine("cfwae://account:token@ignored.example")
     with engine.connect() as connection:
         result = connection.execute(
@@ -42,7 +36,7 @@ def test_sqlalchemy_query(monkeypatch):
 
 def test_empty_then_failed_query(monkeypatch):
     responses = iter([recorded("select_zero_rows"), recorded("error_bad_sql")])
-    monkeypatch.setattr(httpx, "post", lambda *a, **kw: next(responses))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: next(responses))
     cursor = dbapi.connect("account", "token").cursor()
     cursor.execute("SELECT blob1 FROM api_requests LIMIT 0")
     assert cursor.description[0][0] == "blob1"
@@ -55,7 +49,7 @@ def test_empty_then_failed_query(monkeypatch):
 
 def test_rate_limit_then_success(monkeypatch):
     responses = iter([httpx.Response(429), recorded("show_tables")])
-    monkeypatch.setattr(httpx, "post", lambda *a, **kw: next(responses))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: next(responses))
     monkeypatch.setattr(
         "sqlalchemy_cf_analytics_engine.dbapi.time.sleep", lambda _: None
     )

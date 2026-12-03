@@ -10,10 +10,11 @@ connection URI, so the token cannot be sent anywhere else.
 
 from __future__ import annotations
 
+import math
 import re
 import time
-from collections.abc import Sequence
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 from typing import Any
 
 import httpx
@@ -35,6 +36,73 @@ API_URL = (
 _READ_ONLY_QUERY_PREFIX = re.compile(r"(?:SELECT\b|SHOW\s+TABLES\b)", re.IGNORECASE)
 _FORMAT_JSON_SUFFIX = re.compile(r"\bFORMAT\s+JSON$", re.IGNORECASE)
 
+# Mask comments and quoted tokens before checking statement boundaries.
+_SQL_TOKEN = re.compile(
+    r"""'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|--[^\r\n]*|/\*.*?\*/""",
+    re.DOTALL,
+)
+_BIND_TOKEN = re.compile(_SQL_TOKEN.pattern + r"|%%|%\(([^()]+)\)s", re.DOTALL)
+
+
+def _prepare_statement(operation: str) -> str:
+    sql = operation.strip()
+
+    def mask(match: re.Match[str]) -> str:
+        token = match.group()
+        fill = " " if token.startswith(("--", "/*")) else "?"
+        return fill * len(token)
+
+    masked = _SQL_TOKEN.sub(mask, sql).rstrip()
+    if masked.endswith(";"):
+        end = len(masked) - 1
+        sql = sql[:end] + sql[end + 1 :]
+        masked = masked[:end].rstrip()
+    if ";" in masked or not _READ_ONLY_QUERY_PREFIX.match(masked.lstrip()):
+        raise NotSupportedError("Expected one SELECT or SHOW TABLES query")
+    if not _FORMAT_JSON_SUFFIX.search(masked):
+        sql += "\nFORMAT JSON"
+    return sql
+
+
+def validate_string_literal(value: str) -> None:
+    """Reject characters Cloudflare cannot represent in string literals."""
+    if "'" in value or "\\" in value:
+        raise ValueError("Cloudflare strings cannot contain apostrophes or backslashes")
+
+
+def _render_value(value: object, name: str) -> str:
+    # Exact types keep subclass-defined string conversions out of SQL.
+    # pylint: disable=unidiomatic-typecheck
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return str(value)
+    if type(value) is datetime:
+        return f"'{value.isoformat(sep=' ')}'"
+    if type(value) is date:
+        return f"'{value.isoformat()}'"
+    if type(value) is str:
+        try:
+            validate_string_literal(value)
+        except ValueError as exc:
+            raise ProgrammingError(str(exc)) from exc
+        return "'" + value + "'"
+    raise ProgrammingError(f"Unsupported value for bound parameter {name!r}")
+
+
+def _bind(sql: str, parameters: Mapping[str, Any]) -> str:
+    def render(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name is None:
+            return match.group().replace("%%", "%")
+        if name not in parameters:
+            raise ProgrammingError(f"Missing bound parameter {name!r}")
+        return _render_value(parameters[name], name)
+
+    return _BIND_TOKEN.sub(render, sql)
+
 
 def connect(account_id: str, api_token: str, timeout: float = 30.0) -> Connection:
     """Return a connection. Nothing is sent to Cloudflare until a query runs."""
@@ -50,6 +118,7 @@ class Connection:
     """Holds the credentials. The SQL API is stateless, so there is no session."""
 
     def __init__(self, account_id: str, api_token: str, timeout: float) -> None:
+        self.client = httpx.Client()
         self.account_id = account_id
         self.api_token = api_token
         self.timeout = timeout
@@ -60,13 +129,16 @@ class Connection:
         return Cursor(self)
 
     def close(self) -> None:
+        self.client.close()
         self.closed = True
 
     def commit(self) -> None:
-        """No-op: the driver is read-only and has no transactions."""
+        """Check the connection; the SQL API has no transactions."""
+        self._check_open()
 
     def rollback(self) -> None:
-        """No-op: the driver is read-only and has no transactions."""
+        """Check the connection; the SQL API has no transactions."""
+        self._check_open()
 
     def _check_open(self) -> None:
         if self.closed:
@@ -94,18 +166,16 @@ class Cursor:
         self._position = 0
         self.rowcount = -1
 
-        if parameters:
-            raise NotSupportedError("Bound parameters are not supported yet")
-        sql = operation.strip().removesuffix(";").rstrip()
-        if ";" in sql or not _READ_ONLY_QUERY_PREFIX.match(sql):
-            raise NotSupportedError("Expected one SELECT or SHOW TABLES query")
-        if not _FORMAT_JSON_SUFFIX.search(sql):
-            sql += "\nFORMAT JSON"
+        sql = _prepare_statement(operation)
+        if isinstance(parameters, Mapping):
+            sql = _bind(sql, parameters)
+        elif parameters is not None and parameters != ():
+            raise ProgrammingError("Expected a mapping of named parameters")
 
         connection = self.connection
         for attempt in range(3):
             try:
-                response = httpx.post(
+                response = connection.client.post(
                     API_URL.format(account_id=connection.account_id),
                     headers={"Authorization": f"Bearer {connection.api_token}"},
                     content=sql.encode(),
@@ -151,7 +221,9 @@ class Cursor:
         return self
 
     def executemany(self, operation: str, seq_of_parameters: Sequence[Any]) -> None:
-        raise NotImplementedError("executemany is not supported")
+        """Batch execution is unsupported for this read-only driver."""
+        self._check_open()
+        raise NotSupportedError("executemany is not supported")
 
     def fetchone(self) -> tuple[Any, ...] | None:
         self._check_executed()
@@ -163,7 +235,10 @@ class Cursor:
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
         self._check_executed()
-        size = size or self.arraysize
+        if size is None:
+            size = self.arraysize
+        if size < 0:
+            raise ProgrammingError("fetchmany size must be non-negative")
         rows = self._rows[self._position : self._position + size]
         self._position += len(rows)
         return rows
@@ -176,6 +251,7 @@ class Cursor:
 
     def close(self) -> None:
         self.closed = True
+        self._rows.clear()
 
     def setinputsizes(self, sizes: Any) -> None:
         """Required by PEP 249; does nothing."""
@@ -199,7 +275,7 @@ def _convert(value: Any, type_name: str) -> Any:
         return None
     if type_name == "DateTime":
         return datetime.fromisoformat(value)
-    if type_name in ("UInt32", "UInt64"):
+    if type_name in ("UInt8", "UInt32", "UInt64"):
         return int(value)
     if type_name == "Float64":
         return float(value)
