@@ -1,0 +1,2 @@
+Input was invalid: IN expression types must be consistent but instead had Integer and Null: 1 IN (NULL)
+HTTP 422
