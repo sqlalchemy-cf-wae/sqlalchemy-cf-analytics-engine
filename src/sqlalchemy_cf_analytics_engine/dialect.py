@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import re
 from types import ModuleType
 from typing import Any
 
-from sqlalchemy import exc
+from sqlalchemy import String, Unicode, exc, func
 from sqlalchemy.engine import Connection, default, reflection
 from sqlalchemy.engine.url import URL
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.compiler import SQLCompiler
-from sqlalchemy.sql.elements import BindParameter, ColumnClause, Label
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    Cast,
+    ColumnClause,
+    Label,
+    TextClause,
+    UnaryExpression,
+)
+from sqlalchemy.sql.functions import Function
+from sqlalchemy.sql.selectable import TableClause
 from sqlalchemy.sql.type_api import TypeEngine
 
 from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
@@ -20,6 +30,29 @@ from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 # Inherit SQLAlchemy's defaults for unsupported compiler operations.
 class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
     """Compile SQLAlchemy expressions for the Analytics Engine SQL API."""
+
+    def visit_count_func(self, expression: Function[Any], **kw: Any) -> str:
+        """Count rows or non-null values with the corresponding WAE aggregate."""
+        if len(expression.clauses) == 1:
+            (argument,) = expression.clauses
+            if isinstance(argument, TextClause) or (
+                isinstance(argument, ColumnClause) and argument.is_literal
+            ):
+                # Opaque SQL can contain DISTINCT or other aggregate syntax.
+                raw = (
+                    argument.text if isinstance(argument, TextClause) else argument.name
+                )
+                token = raw.strip()
+                if token == "*":
+                    return "count()"
+                if token.isidentifier():
+                    return f"countIf({token} IS NOT NULL)"
+            elif not (
+                isinstance(argument, UnaryExpression)
+                and argument.operator is operators.distinct_op
+            ):
+                return self.process(func.countIf(argument.is_not(None)), **kw)
+        return "count" + self.function_argspec(expression, **kw)
 
     def group_by_clause(self, select, **kw):
         """Use selected labels for WAE's column-name-only grouping syntax."""
@@ -32,6 +65,77 @@ class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
             else:
                 terms.append(self.process(key, **kw))
         return " GROUP BY " + ", ".join(terms) if terms else ""
+
+    def translate_select_structure(self, select, **kw):
+        """Group a single physical column to obtain its distinct values."""
+        if (
+            self.stack
+            or not select._distinct
+            or select._distinct_on
+            or len(select._raw_columns) != 1
+            or select._group_by_clauses
+            or select._having_criteria
+            or select._order_by_clauses
+        ):
+            return select
+        field = select._raw_columns[0]
+        column = field.element if isinstance(field, Label) else field
+        if not isinstance(column, ColumnClause) or column.is_literal:
+            return select
+        sources = select.get_final_froms()
+        if len(sources) != 1 or not isinstance(sources[0], TableClause):
+            return select
+        grouped = select.group_by(field)
+        grouped._distinct = False
+        return grouped._annotate({"cfwae_filter_column": column})
+
+    def _filter_search_haystack(self, expression, **kw):
+        if (
+            not self.stack
+            or not isinstance(expression, Function)
+            or expression.name != "lower"
+            or expression.packagenames
+            or len(expression.clauses) != 1
+        ):
+            return None
+        (arg,) = expression.clauses
+        column = arg
+        if isinstance(arg, Cast):
+            if (
+                type(arg.type) is not String
+                or arg.type.length is not None
+                or arg.type.collation
+            ):
+                return None
+            column = arg.clause
+        if isinstance(column, Label):
+            column = column.element
+        select = self.stack[-1]["selectable"]
+        if column is not select._annotations.get("cfwae_filter_column"):
+            return None
+        value = self.process(column, **kw)
+        # WAE's format() renders numeric and timestamp values for text search.
+        if isinstance(arg, Cast):
+            value = f"format('{{}}', {value})"
+        return f"lower({value})"
+
+    def visit_contains_op_binary(self, binary, operator, **kw):
+        # Only inline patterns are fixed. A runtime bind could supply a wildcard.
+        rhs = binary.right
+        if (
+            kw.get("literal_binds")
+            and binary.modifiers.get("escape") == "/"
+            and isinstance(rhs, BindParameter)
+            and type(rhs.type) in (String, Unicode)
+            and type(rhs.value) is str
+            and re.fullmatch(r"(?:[^/%_]|/[/_%])*", rhs.value)
+        ):
+            haystack = self._filter_search_haystack(binary.left, **kw)
+            if haystack is not None:
+                needle = re.sub(r"/([/%_])", r"\1", rhs.value)
+                literal = self.render_literal_value(needle, rhs.type)
+                return f"POSITION({literal} IN {haystack}) > 0"
+        return super().visit_contains_op_binary(binary, operator, **kw)
 
     def visit_column(self, column: ColumnClause[Any], **kwargs: Any) -> str:
         # WAE accepts bare column names. Keep outer references and references

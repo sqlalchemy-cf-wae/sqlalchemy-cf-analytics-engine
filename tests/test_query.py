@@ -64,3 +64,46 @@ def test_group_by_selected_bucket():
     statement = select(bucket, func.count()).group_by(bucket)
     dialect = create_engine("cfwae://account:token@").dialect
     assert str(statement.compile(dialect=dialect)).endswith('GROUP BY "hour bucket"')
+
+
+def test_count_expressions():
+    from sqlalchemy import column, distinct, func, literal_column
+
+    dialect = create_engine("cfwae://account:token@").dialect
+    value = column("double1")
+    assert str(func.count().compile(dialect=dialect)) == "count()"
+    assert str(func.count(literal_column("*")).compile(dialect=dialect)) == "count()"
+    assert (
+        str(func.count(value).compile(dialect=dialect))
+        == "countIf(double1 IS NOT NULL)"
+    )
+    assert (
+        str(func.count(distinct(value)).compile(dialect=dialect))
+        == "count(DISTINCT double1)"
+    )
+    assert (
+        str(func.sum(column("_sample_interval")).compile(dialect=dialect))
+        == "sum(_sample_interval)"
+    )
+
+
+def test_count_text_arguments():
+    from sqlalchemy import func, literal_column
+    from sqlalchemy.sql.functions import Function
+
+    dialect = create_engine("cfwae://account:token@").dialect
+    for argument in (text, literal_column):
+        assert str(func.count(argument("*")).compile(dialect=dialect)) == "count()"
+        assert (
+            str(func.count(argument("blob1")).compile(dialect=dialect))
+            == "countIf(blob1 IS NOT NULL)"
+        )
+        assert (
+            str(func.count(argument("DISTINCT blob1")).compile(dialect=dialect))
+            == "count(DISTINCT blob1)"
+        )
+    assert str(Function("count").compile(dialect=dialect)) == "count()"
+    assert (
+        str(Function("count", text("blob1"), text("blob2")).compile(dialect=dialect))
+        == "count(blob1, blob2)"
+    )

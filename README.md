@@ -2,7 +2,8 @@
 
 Query [Cloudflare Workers Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/)  
 datasets as tables with SQLAlchemy 2.x. The package includes a read-only  
-SQLAlchemy dialect and Python DBAPI driver for Cloudflare's SQL API. 
+SQLAlchemy dialect and Python DBAPI driver for Cloudflare's SQL API. It also
+registers the SQLGlot dialect under the name `cfwae`.
 
 ## Installation
 
@@ -62,7 +63,8 @@ with engine.connect() as connection:
 
 | Metric | SQL expression |
 | --- | --- |
-| Number of events | `SUM(_sample_interval)` |
+| Stored rows | `count()` |
+| Estimated number of events | `SUM(_sample_interval)` |
 | Sum of `double1` | `SUM(_sample_interval * double1)` |
 | Average of `double1` | `SUM(_sample_interval * double1) / SUM(_sample_interval)` |
 
