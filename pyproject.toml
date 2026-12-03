@@ -21,6 +21,7 @@ classifiers = [
 dependencies = [
     "httpx>=0.27, <1",
     "sqlalchemy>=2.0, <3",
+    "sqlglot>=30.31.0, <31",
 ]
 
 [project.optional-dependencies]
@@ -35,6 +36,9 @@ Homepage = "https://github.com/sqlalchemy-cf-wae/sqlalchemy-cf-analytics-engine"
 [project.entry-points."sqlalchemy.dialects"]
 cfwae = "sqlalchemy_cf_analytics_engine.dialect:CloudflareAnalyticsEngineDialect"
 "cfwae.httpx" = "sqlalchemy_cf_analytics_engine.dialect:CloudflareAnalyticsEngineDialect"
+
+[project.entry-points."sqlglot.dialects"]
+cfwae = "sqlalchemy_cf_analytics_engine.sqlglot:WorkersAnalyticsEngine"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
