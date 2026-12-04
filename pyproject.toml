@@ -1,6 +1,6 @@
 [project]
 name = "sqlalchemy-cf-analytics-engine"
-version = "0.0.3"
+version = "0.0.4"
 description = "Read-only DBAPI driver and SQLAlchemy dialect for Cloudflare Workers Analytics Engine"
 readme = "README.md"
 license = "Apache-2.0"
