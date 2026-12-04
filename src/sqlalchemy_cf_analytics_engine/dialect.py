@@ -22,8 +22,10 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.functions import Function
 from sqlalchemy.sql.selectable import TableClause
 from sqlalchemy.sql.type_api import TypeEngine
+from sqlglot.tokens import TokenType
 
 from sqlalchemy_cf_analytics_engine.dbapi import validate_string_literal
+from sqlalchemy_cf_analytics_engine.sqlglot import WorkersAnalyticsEngine
 from sqlalchemy_cf_analytics_engine.types import get_sqla_type
 
 
@@ -136,6 +138,28 @@ class CloudflareSQLCompiler(SQLCompiler):  # pylint: disable=abstract-method
                 literal = self.render_literal_value(needle, rhs.type)
                 return f"POSITION({literal} IN {haystack}) > 0"
         return super().visit_contains_op_binary(binary, operator, **kw)
+
+    def escape_literal_column(self, text: str) -> str:
+        if "*" in text and "count" in text.lower():
+            tokens = WorkersAnalyticsEngine().tokenize(text)
+            # Remove only the wildcard, retaining comments and original spelling.
+            parts = []
+            start = 0
+            for i, (name, left, star, right) in enumerate(
+                zip(tokens, tokens[1:], tokens[2:], tokens[3:])
+            ):
+                if (
+                    name.token_type == TokenType.VAR
+                    and name.text.lower() == "count"
+                    and (i == 0 or tokens[i - 1].token_type != TokenType.DOT)
+                    and left.token_type == TokenType.L_PAREN
+                    and star.token_type == TokenType.STAR
+                    and right.token_type == TokenType.R_PAREN
+                ):
+                    parts.append(text[start : star.start])
+                    start = star.end + 1
+            text = "".join([*parts, text[start:]])
+        return super().escape_literal_column(text)
 
     def visit_column(self, column: ColumnClause[Any], **kwargs: Any) -> str:
         # WAE accepts bare column names. Keep outer references and references

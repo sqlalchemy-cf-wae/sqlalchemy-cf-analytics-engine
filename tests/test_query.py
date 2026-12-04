@@ -107,3 +107,29 @@ def test_count_text_arguments():
         str(Function("count", text("blob1"), text("blob2")).compile(dialect=dialect))
         == "count(blob1, blob2)"
     )
+
+
+@pytest.mark.parametrize(
+    ("expression", "label", "expected"),
+    [
+        ("COUNT(*)", None, "COUNT()"),
+        (
+            "if(blob1 = 'COUNT(*)', count ( * ), 0) * CoUnT(/* COUNT(*) */*)",
+            None,
+            "if(blob1 = 'COUNT(*)', count (  ), 0) * CoUnT(/* COUNT(*) */)",
+        ),
+        (
+            '"COUNT(*)" + ns.count(*) + COUNT() + COUNT(DISTINCT blob1)',
+            None,
+            '"COUNT(*)" + ns.count(*) + COUNT() + COUNT(DISTINCT blob1)',
+        ),
+        ("SUM(double1) / COUNT(*)", "ratio", "SUM(double1) / COUNT() AS ratio"),
+    ],
+)
+def test_literal_count_compilation(expression, label, expected):
+    from sqlalchemy import literal_column, select
+
+    field = literal_column(expression)
+    statement = select(field.label(label) if label else field)
+    dialect = create_engine("cfwae://account:token@").dialect
+    assert str(statement.compile(dialect=dialect)) == f"SELECT {expected}"
